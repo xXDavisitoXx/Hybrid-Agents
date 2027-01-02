@@ -259,7 +259,14 @@ async fn edit(
                     "El proyecto ha cambiado. Revisa e inténtalo otra vez.",
                 ));
             }
+            let updates_folders = matches!(
+                &c.edit,
+                Edit::Layout { rooms: Some(_), .. } | Edit::Workspace { .. }
+            );
             office.edit(c.edit)?;
+            if updates_folders {
+                office.ensure_room_folders()?;
+            }
             s.save(id, &mut office)?;
             Ok(office)
         })

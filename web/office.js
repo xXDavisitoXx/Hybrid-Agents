@@ -1,4 +1,12 @@
 import { t } from './i18n.js';
+export function roomBounds(x, y, endX, endY) {
+    const clamp = (n, max) => Math.max(0, Math.min(n, max - 1));
+    x = clamp(x, W);
+    endX = clamp(endX, W);
+    y = clamp(y, H);
+    endY = clamp(endY, H);
+    return { x: Math.min(x, endX), y: Math.min(y, endY), width: Math.abs(x - endX) + 1, height: Math.abs(y - endY) + 1 };
+}
 // The world is drawn in integer pixels. Only the actors change between frames.
 export const OFFICE_WIDTH = 45, OFFICE_HEIGHT = 20;
 const T = 24, W = OFFICE_WIDTH, H = OFFICE_HEIGHT, ink = '#252238', shadow = '#33203a40';
@@ -256,8 +264,8 @@ export const defaultSigns = [
     { x: 20, y: 11, title: 'SALA DE EQUIPO' }, { x: 5, y: 7, title: 'REUNIONES' },
     { x: 16, y: 7, title: 'DIRECCIÓN' }, { x: 27, y: 7, title: 'VICEPRESIDENCIA' },
     { x: 2, y: 11, title: 'SALA DE JUEGOS' }, { x: 35, y: 7, title: 'CAFETERÍA' },
-    { x: 41, y: 7, title: 'DESPACHO LIBRE' }, { x: 34, y: 11, title: 'DESPACHO LIBRE' },
-    { x: 41, y: 11, title: 'DESPACHO LIBRE' },
+    { x: 41, y: 7, title: 'DESARROLLO' }, { x: 34, y: 11, title: 'RECEPCIÓN' },
+    { x: 41, y: 11, title: 'EDICIÓN' },
 ];
 export const stations = [14, 18].flatMap(y => [12, 16, 20, 24, 28].map(x => [x, y]));
 export const executiveStations = [[27, 5], [41, 5], [35, 15], [41, 15]];
@@ -599,7 +607,7 @@ export function scene(items) {
             add(x, y, 'chair');
     defaultPlaque(35, 7, 840, 180, 'CAFETERÍA');
     rug(916, 37, 158, 135, '#58627d', '#9db5d0');
-    defaultPlaque(41, 7, 984, 180, 'DESPACHO LIBRE');
+    defaultPlaque(41, 7, 984, 180, 'DESARROLLO');
     add(39, 1, 'books');
     add(43, 2, 'lamp');
     add(39, 6, 'plant');
@@ -609,7 +617,7 @@ export function scene(items) {
     for (const x of [35, 41]) {
         const center = x === 35 ? 828 : 984;
         rug((x - 3) * T + 4, 302, x === 41 ? 158 : 110, 164, '#55516f', '#a8a0c5');
-        defaultPlaque(x === 35 ? 34 : 41, 11, center, 274, 'DESPACHO LIBRE');
+        defaultPlaque(x === 35 ? 34 : 41, 11, center, 274, x===35?'RECEPCIÓN':'EDICIÓN');
         add(x === 35 ? 33 : 40, 14, x === 35 ? 'officeDesk' : 'workstation');
         add(x - 2, 17, 'books');
         add(x === 35 ? 36 : 43, 17, 'plant');
@@ -679,6 +687,7 @@ export class OfficeView {
     canvas;
     select;
     paint;
+    markRoom;
     c;
     zoom = 1;
     pan = [0, 0];
@@ -688,11 +697,16 @@ export class OfficeView {
     map;
     timer;
     hold;
+    rooms = [];
+    roomTool = false;
+    showRoomNames = false;
+    roomPreview;
     drag = null;
-    constructor(canvas, select, paint) {
+    constructor(canvas, select, paint, markRoom) {
         this.canvas = canvas;
         this.select = select;
         this.paint = paint;
+        this.markRoom = markRoom;
         this.canvas = canvas;
         this.c = canvas.getContext('2d');
         this.select = select;
@@ -704,6 +718,10 @@ export class OfficeView {
         new ResizeObserver(() => this.resize()).observe(canvas);
         this.resize();
         const local = (e) => [e.clientX - canvas.getBoundingClientRect().left, e.clientY - canvas.getBoundingClientRect().top];
+        const tile = (e) => {
+            const [x, y] = local(e), [ox, oy, s] = this.transform();
+            return [Math.floor((x - ox) / s / T), Math.floor((y - oy) / s / T)];
+        };
         const hit = (e) => {
             const [x, y] = local(e), [ox, oy, s] = this.transform();
             const a = (x - ox) / s, b = (y - oy) / s;
@@ -715,8 +733,15 @@ export class OfficeView {
         canvas.onpointerdown = e => {
             if (e.button !== 0)
                 return;
+            const start = this.edit && this.roomTool ? tile(e) : undefined;
+            if (start && (start[0] < 0 || start[0] >= W || start[1] < 0 || start[1] >= H))
+                return;
             canvas.setPointerCapture(e.pointerId);
-            this.drag = { x: e.clientX, y: e.clientY, pan: this.pan, p: hit(e) };
+            this.drag = { x: e.clientX, y: e.clientY, pan: this.pan, p: hit(e), tile: start };
+            if (start) {
+                this.roomPreview = roomBounds(...start, ...start);
+                this.draw();
+            }
             if (e.pointerType === 'touch' && this.drag.p && !this.edit)
                 this.hold = window.setTimeout(() => { if (this.drag?.p)
                     this.select(this.drag.p.id, e); this.drag = null; }, 600);
@@ -724,6 +749,11 @@ export class OfficeView {
         canvas.onpointermove = e => {
             if (!this.drag) {
                 canvas.style.cursor = this.edit ? 'crosshair' : hit(e) ? 'pointer' : 'grab';
+                return;
+            }
+            if (this.drag.tile) {
+                this.roomPreview = roomBounds(...this.drag.tile, ...tile(e));
+                this.draw();
                 return;
             }
             const dx = e.clientX - this.drag.x, dy = e.clientY - this.drag.y;
@@ -734,9 +764,17 @@ export class OfficeView {
                 this.draw();
             }
         };
-        canvas.onpointercancel = () => { clearTimeout(this.hold); this.drag = null; };
+        canvas.onpointercancel = () => { clearTimeout(this.hold); this.drag = null; this.roomPreview = undefined; this.draw(); };
         canvas.onpointerup = e => {
             clearTimeout(this.hold);
+            if (this.drag?.tile) {
+                const bounds = roomBounds(...this.drag.tile, ...tile(e));
+                this.drag = null;
+                this.roomPreview = undefined;
+                this.draw();
+                this.markRoom?.(bounds);
+                return;
+            }
             if (this.drag && !this.drag.moved) {
                 if (this.edit) {
                     const [x, y] = local(e), [ox, oy, s] = this.transform();
@@ -773,6 +811,8 @@ export class OfficeView {
     sync(o, user) {
         if (!this.edit && JSON.stringify(o.items) !== this.layout)
             this.setLayout(o.items);
+        if (!this.edit)
+            this.rooms = o.rooms ?? [];
         const old = this.people;
         const places = new Set();
         let vicePresidentAssigned = false, vacantOffice = 1;
@@ -780,17 +820,21 @@ export class OfficeView {
             const executive = i > 0 && 'role' in a && /vicepresiden|\bvp\b/i.test(a.role) && !vicePresidentAssigned;
             if (executive)
                 vicePresidentAssigned = true;
-            const [x, y] = i === 0 ? [16, 2] : executive ? executiveStations[0] : stations[i - 1] || executiveStations[vacantOffice++] || [i - stations.length + 7, 10];
+            const [x, y] = i === 0 ? [16, 5] : executive ? executiveStations[0] : stations[i - 1] || executiveStations[vacantOffice++] || [i - stations.length + 7, 10];
             let home = index(x, y);
-            if (i > 0)
+            const room = 'room' in a ? this.rooms.find(r => r.id === a.room) : undefined;
+            const tiles = room ? Array.from({ length: room.width * room.height }, (_, j) => index(room.x + j % room.width, room.y + Math.floor(j / room.width))) : [];
+            if (room)
+                home = tiles.find(k => !places.has(k) && !this.map.blocked.has(k)) ?? tiles.find(k => !this.map.blocked.has(k)) ?? tiles[0];
+            else if (i > 0)
                 while (this.map.blocked.has(home) || places.has(home))
                     home = (home + 1) % (W * H);
             places.add(home);
             const [hx, hy] = point(home);
-            const p = old.find(p => p.id === a.id && p.home === home && !this.map.blocked.has(p.k)) || { id: a.id, x: hx * T + 12, y: hy * T + 21, k: home, path: [], rest: 15 + i * 11, busy: false, back: false, say: "" };
+            const p = old.find(p => p.id === a.id && p.home === home && JSON.stringify(p.room) === JSON.stringify(room) && !this.map.blocked.has(p.k)) || { id: a.id, x: hx * T + 12, y: hy * T + 21, k: home, path: [], rest: 15 + i * 11, busy: false, back: false, say: "" };
             const task = o.tasks.find(t => t.agent === a.id && t.status === 'running');
             if (task && !p.busy) {
-                p.path = path(p.k, home, this.map.blocked);
+                p.path = this.walk(p, home, room);
                 p.rest = 0;
             }
             if (!task && p.busy) {
@@ -800,9 +844,20 @@ export class OfficeView {
             }
             if (task && p.k === home)
                 p.back = true;
-            return Object.assign(p, { home, busy: !!task, name: a.name, avatar: a.avatar, auto: a.auto });
+            return Object.assign(p, { home, room, busy: !!task, name: a.name, avatar: a.avatar, auto: a.auto });
         });
         this.draw();
+    }
+    walk(p, goal, room = p.room) {
+        if (!room)
+            return path(p.k, goal, this.map.blocked);
+        const blocked = new Set(this.map.blocked);
+        for (let k = 0; k < W * H; k++) {
+            const [x, y] = point(k);
+            if (x < room.x || x >= room.x + room.width || y < room.y || y >= room.y + room.height)
+                blocked.add(k);
+        }
+        return path(p.k, goal, blocked);
     }
     tick() {
         if (this.edit || matchMedia('(prefers-reduced-motion: reduce)').matches)
@@ -832,7 +887,9 @@ export class OfficeView {
                 const other = this.people[1 + Math.floor(Math.random() * (this.people.length - 1))];
                 const visiting = other !== p && Math.random() < .45;
                 const goal = p.k !== p.home ? p.home : visiting ? other.k + 1 : choose(destinations, Math.floor(Math.random() * destinations.length));
-                p.path = path(p.k, goal, this.map.blocked);
+                const room = p.room;
+                const destination = room && p.k === p.home ? index(room.x + Math.floor(Math.random() * room.width), room.y + Math.floor(Math.random() * room.height)) : goal;
+                p.path = this.walk(p, destination);
                 p.rest = 60 + Math.random() * 110;
                 p.say = '';
                 active = true;
@@ -859,6 +916,22 @@ export class OfficeView {
             for (let x = 0; x < W; x++)
                 for (let y = 0; y < H; y++)
                     box(c, x * T, y * T, 23, 23, '#fff2');
+        }
+        for (const room of [...this.rooms, ...(this.roomPreview ? [this.roomPreview] : [])]) {
+            const x = room.x * T, y = room.y * T, w = room.width * T, h = room.height * T;
+            box(c, x, y, w, h, '#79ecc51c');
+            c.strokeStyle = '#79ecc5';
+            c.lineWidth = 2;
+            c.strokeRect(x + 1, y + 1, w - 2, h - 2);
+            if ((this.edit || this.showRoomNames) && 'name' in room && typeof room.name === 'string') {
+                c.save();
+                c.beginPath();
+                c.rect(x, y, w, h);
+                c.clip();
+                box(c, x + 2, y + 2, w - 4, 17, '#171924e6');
+                text(c, room.name, x + w / 2, y + 14, '#79ecc5', 11);
+                c.restore();
+            }
         }
         for (const p of [...this.people].sort((a, b) => a.y - b.y)) {
             c.save();

@@ -147,7 +147,7 @@ async function api(url, body, signal) {
     return data;
 }
 const base = { id: '', name: '', avatar: 0, role: 'Asistente', provider: 'llama', connection: '', model: 'Qwen3.5-9B-Q5_K_M', limit: 1024, auto: false, workspace: null };
-const view = new OfficeView(by('scene'), id => menu(id), paint);
+const view = new OfficeView(by('scene'), id => menu(id), paint, markRoom);
 function credentials(target, create = false, draft) {
     const name = field(t('Usuario')), password = field(t('Contraseña'), '', 'password'), code = field(t('Código de la consola'));
     const workspace = field(t('Ruta absoluta de la carpeta de la oficina'));
@@ -388,6 +388,8 @@ function render() {
         tasks();
 }
 function renderSide() {
+    view.showRoomNames = sideTab === 'rooms';
+    view.draw();
     const tabs = el('div', '', 'side-tabs');
     for (const [id, title] of [['agents', 'Agentes'], ['rooms', 'Salas']]) {
         const b = button(t(title), () => { sideTab = id; renderSide(); side.querySelector('.side-tabs .active')?.focus(); }, id === sideTab ? 'active' : '');
@@ -395,8 +397,23 @@ function renderSide() {
         tabs.append(b);
     }
     side.replaceChildren(tabs);
-    if (sideTab === 'rooms')
+    if (sideTab === 'rooms') {
+        const rooms = view.edit ? drafts.at(-1).rooms : office.rooms ?? [];
+        const head = row(el('h2', t('Salas')), button(t('＋ Sala'), () => drawRoom()));
+        head.className = 'bar';
+        side.append(head);
+        if (!rooms.length)
+            side.append(el('p', t('Delimita una sala en el editor para agrupar agentes.')));
+        for (const room of rooms) {
+            const members = office.agents.filter(a => a.room === room.id);
+            const card = el('article');
+            card.append(el('h3', room.name), el('small', room.width + ' × ' + room.height), el('p', members.map(a => a.name).join(', ') || t('Sin agentes')), button(t('Editar sala'), () => editRoom(room)));
+            if (members.length >= 2 && !view.edit)
+                card.append(button(t('Tarea de grupo'), () => assignRoom(room, members), 'primary'));
+            side.append(card);
+        }
         return;
+    }
     const running = office.tasks.filter(t => t.status === 'running');
     const head = row(el('h2', t('Equipo · ') + office.agents.length), button(t('＋ Agente'), () => profile()));
     head.className = 'bar';
@@ -439,6 +456,11 @@ function profile(a = base) {
     workspace.placeholder = t('Usar el workspace de la oficina');
     limit.min = '64';
     limit.max = '4096';
+    const room = el('select');
+    room.add(new Option(t('Sin sala'), ''));
+    for (const entry of office.rooms ?? [])
+        room.add(new Option(entry.name, entry.id));
+    room.value = a.room ?? '';
     const provider = el('select'), models = el('select'), avatars = el('div', '', 'avatar');
     let avatar = a.avatar;
     for (let i = 0; i < 12; i++) {
@@ -478,12 +500,15 @@ function profile(a = base) {
     models.onchange = () => { if (models.value)
         model.value = models.value; };
     void discover();
-    form(dialog, t('Guardar agente'), () => change({ op: 'save', agent: { ...a, name: name.value, role: role.value, provider: (connections.find(c => c.id === provider.value)?.kind || provider.value), connection: connections.some(c => c.id === provider.value) ? provider.value : '', model: model.value, avatar, limit: Number(limit.value), workspace: workspace.value.trim() || null } }), avatars, label(t('Nombre'), name), label(t('Rol e instrucciones'), role), label(t('Proveedor'), provider), models, label(t('Modelo'), model), label(t('Máximo de tokens de salida por tarea'), limit), label(t('Workspace propio · vacío para usar el de la oficina ({workspace})', { workspace: office.workspace || t('sin asignar') }), workspace), button('Usar workspace de la oficina', () => workspace.value = ''), folderPicker(a.workspace || office.workspace, p => workspace.value = p));
+    form(dialog, t('Guardar agente'), () => change({ op: 'save', agent: { ...a, name: name.value, role: role.value, provider: (connections.find(c => c.id === provider.value)?.kind || provider.value), connection: connections.some(c => c.id === provider.value) ? provider.value : '', model: model.value, avatar, limit: Number(limit.value), workspace: workspace.value.trim() || null, room: room.value || null } }), avatars, label(t('Nombre'), name), label(t('Rol e instrucciones'), role), label(t('Sala'), room), label(t('Proveedor'), provider), models, label(t('Modelo'), model), label(t('Máximo de tokens de salida por tarea'), limit), label(t('Workspace propio · vacío para usar el de la oficina ({workspace})', { workspace: office.workspace || t('sin asignar') }), workspace), button('Usar workspace de la oficina', () => workspace.value = ''), folderPicker(a.workspace || office.workspace, p => workspace.value = p));
 }
 function assign(agent = '', parent = '') {
     if (!office.agents.length)
         return profile();
     modal(t('Nueva tarea'));
+    const share = el('input');
+    share.type = 'checkbox';
+    const sharing = label(t('Compartir la entrega y usar el contexto de la sala'), share);
     const who = el('select'), prompt = el('textarea'), before = el('select'), manual = el('select'), dest = el('small');
     for (const a of office.agents)
         who.add(new Option(a.name + ' · ' + a.role, a.id));
@@ -500,18 +525,33 @@ function assign(agent = '', parent = '') {
     manual.add(new Option(t('Según el modo del agente'), 'no'));
     function destination() {
         const a = office.agents[who.selectedIndex];
+        sharing.hidden = !a.room;
+        share.checked = false;
         const c = connections.find(c => c.id === a.connection);
         dest.textContent = t('{provider} · {model} · {limit} tokens de salida · Workspace: {workspace}', {
             provider: c?.name || (a.provider === 'api' ? t('Envío externo a {provider}', { provider: session.api }) : a.provider === 'llama' ? 'llama.cpp' : 'Ollama'),
-            model: a.model, limit: a.limit, workspace: a.workspace || office.workspace || t('sin asignar')
+            model: a.model, limit: a.limit, workspace: (a.room && office.workspace ? office.workspace.replace(/\/$/, '') + '/' + office.rooms?.find(r => r.id === a.room)?.name : null) || a.workspace || office.workspace || t('sin asignar')
         }) + (a.provider === 'api' ? t(' · Los archivos leídos se enviarán a esta API') : '');
     }
     who.onchange = destination;
     destination();
     form(dialog, t('Asignar tarea'), async () => {
-        await change({ op: 'assign', agent: who.value, prompt: prompt.value, parent: before.value || null, manual: manual.value === 'yes' });
+        await change({ op: 'assign', agent: who.value, prompt: prompt.value, parent: before.value || null, manual: manual.value === 'yes', room: share.checked ? office.agents[who.selectedIndex].room : null });
         notify(t('Tarea asignada. Consulta el tablero de tareas.'));
-    }, label(t('Responsable'), who), dest, label(t('Instrucciones'), prompt), label(t('Incluir entrega anterior al finalizar'), before), label(t('Ejecución'), manual));
+    }, label(t('Responsable'), who), dest, label(t('Instrucciones'), prompt), label(t('Incluir entrega anterior al finalizar'), before), label(t('Ejecución'), manual), sharing);
+}
+function assignRoom(room, members) {
+    modal(t('Tarea de grupo') + ' · ' + room.name);
+    const prompt = el('textarea');
+    prompt.required = true;
+    const participants = members.map((agent, i) => {
+        const input = el('input');
+        input.type = 'checkbox';
+        input.checked = true;
+        return { agent, input, label: label((i + 1) + '. ' + agent.name, input) };
+    });
+    form(dialog, t('Asignar tarea'), () => change({ op: 'assign_room', room: room.id,
+        participants: participants.filter(p => p.input.checked).map(p => p.agent.id), prompt: prompt.value }), el('p', t('Cada participante recibe la entrega anterior y aporta su parte en el orden indicado. Las entregas se comparten en la sala.')), ...participants.map(p => p.label), label(t('Instrucciones'), prompt));
 }
 const statusText = { running: 'En curso', pending: 'Pendiente', done: 'Completada', failed: 'Error', cancelled: 'Cancelada', interrupted: 'Interrumpida' };
 function tasks() {
@@ -522,6 +562,9 @@ function tasks() {
         const box = el('article'), buttons = row(), id = task.id;
         const parent = office.tasks.find(p => p.id === task.parent);
         box.append(el('small', task.name + ' · ' + task.model + ' · ' + t(statusText[task.status]) + (task.tokens != null ? ' · ' + task.tokens + ' tokens' : '')), el('h3', task.prompt));
+        const room = office.rooms?.find(r => r.id === task.room);
+        if (room)
+            box.append(el('small', t('Sala') + ' · ' + room.name));
         if (parent)
             box.append(el('small', t('Depende de {task}', { task: parent.name }) + ' · ' + t(statusText[parent.status])));
         box.append(el('pre', task.status === 'failed' || task.status === 'interrupted' ? t(task.result) : task.result), buttons);
@@ -565,7 +608,7 @@ function settings() {
 function languageSettings() {
     modal(t('Idioma'));
     dialog.append(button('← ' + t('Ajustes'), settings, 'settings-back'), languagePicker(() => {
-        view.setLayout(view.edit ? drafts.at(-1) : office.items);
+        view.setLayout(view.edit ? drafts.at(-1).items : office.items);
         render();
         languageSettings();
     }));
@@ -658,13 +701,14 @@ by('workspace').onclick = () => {
     const workspace = field('Ruta absoluta de la carpeta', office.workspace);
     workspace.readOnly = true;
     dialog.append(el('p', t('Los agentes sin workspace propio usan esta carpeta. Pueden leer y escribir archivos de texto directamente. La ruta debe existir en el servidor.')));
-    form(dialog, t('Guardar workspace'), async () => { await change({ op: 'workspace', workspace: workspace.value }); view.setLayout(drafts.at(-1)); }, label(t('Carpeta de la oficina'), workspace), folderPicker(office.workspace, p => workspace.value = p));
+    form(dialog, t('Guardar workspace'), async () => { await change({ op: 'workspace', workspace: workspace.value }); previewLayout(); }, label(t('Carpeta de la oficina'), workspace), folderPicker(office.workspace, p => workspace.value = p));
 };
 by('pause').onclick = () => change({ op: 'pause', paused: !office.paused });
 by('plus').onclick = () => view.scale(1.2);
 by('minus').onclick = () => view.scale(1 / 1.2);
 by('reset').onclick = () => view.scale(0);
-let drafts = [], initial = '';
+let drafts = [], initial = '', roomToDraw;
+const currentLayout = () => ({ items: office.items, rooms: office.rooms ?? [] });
 const catalog = [
     { name: 'Muebles', items: [['desk', 'Escritorio'], ['workstation', 'Puesto de trabajo'], ['officeDesk', 'Mesa de despacho'], ['executiveDesk', 'Escritorio amplio'], ['boardTable', 'Mesa de conferencias'], ['meetingTable', 'Mesa de reuniones'], ['chair', 'Silla'], ['executiveChair', 'Sillón de cuero'], ['sofa', 'Sofá'], ['books', 'Estantería'], ['cabinet', 'Armario'], ['sideTable', 'Mesa auxiliar'], ['box', 'Caja']] },
     { name: 'Electrodomésticos', items: [['coffee', 'Cafetera'], ['fridge', 'Frigorífico'], ['microwave', 'Microondas'], ['counter', 'Encimera'], ['cup', 'Taza']] },
@@ -676,6 +720,9 @@ const catalog = [
 ];
 let category = 0, selectedTool = 'desk';
 function renderPalette() {
+    view.roomTool = selectedTool === 'room';
+    by('drawRoom').classList.toggle('active', view.roomTool);
+    by('drawRoom').setAttribute('aria-pressed', String(view.roomTool));
     const categories = by('categories'), palette = by('palette');
     categories.replaceChildren();
     palette.replaceChildren();
@@ -688,6 +735,9 @@ function renderPalette() {
         const name = t(key);
         const b = button('', () => {
             selectedTool = kind;
+            view.roomTool = false;
+            by('drawRoom').classList.remove('active');
+            by('drawRoom').setAttribute('aria-pressed', 'false');
             palette.querySelectorAll('button').forEach(option => {
                 const active = option.dataset.kind === kind;
                 option.classList.toggle('active', active);
@@ -702,7 +752,7 @@ function renderPalette() {
         b.setAttribute('aria-pressed', String(kind === selectedTool));
         palette.append(b);
     }
-    by('selectedTool').textContent = t('Seleccionado: {tool}', { tool: palette.querySelector('button.active')?.textContent || '' });
+    by('selectedTool').textContent = view.roomTool ? t('Arrastra sobre el mapa para delimitar la sala.') : t('Seleccionado: {tool}', { tool: palette.querySelector('button.active')?.textContent || '' });
 }
 localizeShell();
 renderPalette();
@@ -711,20 +761,103 @@ function editing(on) {
     by('editor').hidden = !on;
     by('officeControls').hidden = on;
     if (on) {
-        initial = JSON.stringify(office.items);
-        drafts = [office.items.slice()];
+        initial = JSON.stringify(currentLayout());
+        drafts = [currentLayout()];
         notify(t('Selecciona un objeto y pulsa en la cuadrícula para editar cualquier sala.'));
     }
-    else
+    else {
+        roomToDraw = undefined;
         view.setLayout(office.items);
+        if (selectedTool === 'room')
+            selectedTool = catalog[category].items[0][0];
+        renderPalette();
+    }
     render();
 }
+function previewLayout() {
+    const draft = drafts.at(-1);
+    view.setLayout(draft.items);
+    view.rooms = draft.rooms;
+    view.draw();
+}
+function updateRooms(rooms) {
+    drafts.push({ ...drafts.at(-1), rooms });
+    previewLayout();
+    renderSide();
+}
+function drawRoom(room) {
+    if (!view.edit) {
+        tab(false);
+        editing(true);
+    }
+    sideTab = 'rooms';
+    renderSide();
+    roomToDraw = room;
+    selectedTool = 'room';
+    renderPalette();
+}
+function replaceRoom(room) {
+    const rooms = drafts.at(-1).rooms;
+    if (rooms.some(r => r.id !== room.id && room.x < r.x + r.width && r.x < room.x + room.width && room.y < r.y + r.height && r.y < room.y + room.height)) {
+        throw Error(t('Los límites de las salas deben estar dentro del mapa y no solaparse'));
+    }
+    updateRooms(rooms.some(r => r.id === room.id) ? rooms.map(r => r.id === room.id ? room : r) : [...rooms, room]);
+}
+function markRoom(bounds) {
+    if (roomToDraw) {
+        const room = drafts.at(-1).rooms.find(r => r.id === roomToDraw?.id);
+        if (!room) {
+            drawRoom();
+            return;
+        }
+        try {
+            replaceRoom({ ...room, ...bounds });
+            roomToDraw = undefined;
+            selectedTool = catalog[category].items[0][0];
+            renderPalette();
+        }
+        catch (e) {
+            report(e);
+        }
+    }
+    else
+        roomName({ ...bounds, id: Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join(''), name: '' });
+}
+function roomName(room) {
+    modal(t(room.name ? 'Editar sala' : 'Nueva sala'));
+    const name = field(t('Nombre'), room.name);
+    name.maxLength = 32;
+    form(dialog, t('Guardar sala'), async () => {
+        if (!name.value.trim())
+            throw Error(t('Nombre inválido'));
+        replaceRoom({ ...room, name: name.value.trim() });
+        dialog.close();
+    }, label(t('Nombre'), name));
+    if (room.name)
+        dialog.append(button(t('Redibujar límites'), () => { dialog.close(); drawRoom(room); }), button(t('Eliminar sala'), () => {
+            updateRooms(drafts.at(-1).rooms.filter(r => r.id !== room.id));
+            if (roomToDraw?.id === room.id) {
+                roomToDraw = undefined;
+                selectedTool = catalog[category].items[0][0];
+                renderPalette();
+            }
+            dialog.close();
+        }, 'danger'));
+}
+function editRoom(room) {
+    if (!view.edit) {
+        tab(false);
+        editing(true);
+    }
+    roomName(room);
+}
+by('drawRoom').onclick = () => drawRoom();
 function paint(x, y) {
     if (x < 0 || x >= OFFICE_WIDTH || y < 0 || y >= OFFICE_HEIGHT)
         return;
     let signText;
     if (selectedTool === 'sign') {
-        const previous = drafts.at(-1).find(i => i.x === x && i.y === y && i.kind === 'sign');
+        const previous = drafts.at(-1).items.find(i => i.x === x && i.y === y && i.kind === 'sign');
         const defaultTitle = defaultSigns.find(i => i.x === x && i.y === y)?.title;
         const entered = prompt(t('Texto del cartel'), previous?.text || (defaultTitle ? t(defaultTitle) : ''));
         if (entered === null)
@@ -736,25 +869,24 @@ function paint(x, y) {
     const width = selectedTool === 'boardTable' ? 6 : selectedTool === 'executiveDesk' ? 5 : selectedTool === 'conferenceScreen' ? 4 : selectedTool === 'officeDesk' ? 3 : ['workstation', 'meetingTable'].includes(selectedTool) ? 2 : 1;
     if (x + width > OFFICE_WIDTH)
         return notify(t('Este objeto no cabe en esa zona'));
-    const items = drafts.at(-1).filter(i => i.x !== x || i.y !== y);
+    const items = drafts.at(-1).items.filter(i => i.x !== x || i.y !== y);
     if (items.some(i => i.y === y && x < i.x + (i.kind === 'boardTable' ? 6 : i.kind === 'executiveDesk' ? 5 : i.kind === 'conferenceScreen' ? 4 : i.kind === 'officeDesk' ? 3 : ['workstation', 'meetingTable'].includes(i.kind) ? 2 : 1) && i.x < x + width))
         return notify(t('Ya hay otro objeto en esas casillas'));
     if (selectedTool !== 'restore')
         items.push({ x, y, kind: selectedTool, ...(signText ? { text: signText } : {}) });
     if (items.length > 200)
         return notify(t('Máximo de 200 cambios por escenario'));
-    drafts.push(items);
-    view.setLayout(items);
-    view.draw();
+    drafts.push({ ...drafts.at(-1), items });
+    previewLayout();
 }
 by('edit').onclick = () => editing(true);
 by('discard').onclick = () => editing(false);
 by('undo').onclick = () => { if (drafts.length > 1)
-    drafts.pop(); view.setLayout(drafts.at(-1)); view.draw(); };
+    drafts.pop(); previewLayout(); renderSide(); };
 by('save').onclick = async () => {
-    if (initial !== JSON.stringify(office.items))
+    if (initial !== JSON.stringify(currentLayout()))
         return notify(t('Otra sesión ha cambiado el escenario. Cancela y revisa los cambios.'));
-    await change({ op: 'layout', items: drafts.at(-1) });
+    await change({ op: 'layout', ...drafts.at(-1) });
     editing(false);
 };
 init().catch(e => { side.replaceChildren(el('h2', t('No se pudo abrir la oficina')), el('p', String(e)), button(t('Reintentar'), () => location.reload())); });

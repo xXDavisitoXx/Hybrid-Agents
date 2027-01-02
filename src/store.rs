@@ -1,6 +1,6 @@
 use crate::{
     Error, Result,
-    office::{Agent, Edit, Item, Office, Status},
+    office::{Agent, Edit, Item, Office, Room, Status},
     providers::Output,
     providers::{Connection as ProviderConnection, Provider},
     random,
@@ -48,6 +48,8 @@ pub struct OfficeConfig {
     #[serde(default)]
     workspace: String,
     items: Vec<Item>,
+    #[serde(default = "crate::office::default_rooms")]
+    rooms: Vec<Room>,
     agents: Vec<AgentConfig>,
 }
 
@@ -64,6 +66,8 @@ struct AgentConfig {
     connection: String,
     #[serde(default)]
     workspace: Option<String>,
+    #[serde(default)]
+    room: Option<String>,
 }
 
 impl Store {
@@ -217,7 +221,8 @@ impl Store {
     }
 
     pub fn create_user(&mut self, user: &User, hash: String, workspace: String) -> Result<()> {
-        let body = serde_json::to_string(&Office::new("Mi oficina".into(), workspace)?)?;
+        let office = Office::new("Mi oficina".into(), workspace)?;
+        let body = serde_json::to_string(&office)?;
         let tx = self.db.transaction()?;
         if tx.execute(
             "INSERT OR IGNORE INTO users VALUES(?1,?2,?3)",
@@ -230,6 +235,7 @@ impl Store {
             "INSERT INTO projects(owner,name,body,ready) VALUES(?1,'Mi oficina',?2,0)",
             params![user.name, body],
         )?;
+        office.ensure_room_folders()?;
         tx.commit()?;
         self.setup = None;
         Ok(())
@@ -266,6 +272,7 @@ impl Store {
             return Err(Error::bad("Máximo de 50 proyectos"));
         }
         let office = Office::new(name, workspace)?;
+        office.ensure_room_folders()?;
         self.db.execute(
             "INSERT INTO projects(owner,name,body,ready) VALUES(?1,?2,?3,0)",
             params![user.name, office.name, serde_json::to_string(&office)?],
@@ -282,6 +289,7 @@ impl Store {
                     name: office.name,
                     workspace: office.workspace,
                     items: office.items,
+                    rooms: office.rooms,
                     agents: office
                         .agents
                         .into_iter()
@@ -295,6 +303,7 @@ impl Store {
                             limit: a.limit,
                             connection: a.connection,
                             workspace: a.workspace,
+                            room: a.room,
                         })
                         .collect(),
                 })
@@ -336,7 +345,10 @@ impl Store {
             };
             let mut office = Office::new(entry.name, workspace)?;
             office.agents.clear();
-            office.edit(Edit::Layout { items: entry.items })?;
+            office.edit(Edit::Layout {
+                items: entry.items,
+                rooms: Some(entry.rooms),
+            })?;
             for a in entry.agents {
                 let connection = if a.connection.is_empty()
                     || self
@@ -359,11 +371,15 @@ impl Store {
                         limit: a.limit,
                         connection,
                         workspace: a.workspace,
+                        room: a.room,
                     },
                 })?;
             }
             office.paused = true;
             prepared.push(office);
+        }
+        for office in &prepared {
+            office.ensure_room_folders()?;
         }
         let tx = self.db.transaction()?;
         let mut created = Vec::with_capacity(prepared.len());
@@ -381,7 +397,9 @@ impl Store {
         if !self.projects(user)?.iter().any(|(i, _)| *i == id) {
             return Err(Error::denied());
         }
-        self.load(id)
+        let office = self.load(id)?;
+        office.ensure_room_folders()?;
+        Ok(office)
     }
     fn load(&self, id: i64) -> Result<Office> {
         let body: String =
@@ -390,6 +408,7 @@ impl Store {
         Ok(serde_json::from_str(&body)?)
     }
     pub fn save(&mut self, id: i64, o: &mut Office) -> Result<()> {
+        o.cancel_blocked_room_tasks();
         o.revision += 1;
         self.db.execute(
             "UPDATE projects SET name=?1,body=?2,ready=?3 WHERE id=?4",
@@ -418,6 +437,7 @@ impl Store {
             return Ok(None);
         };
         let mut office = self.load(project)?;
+        office.ensure_room_folders()?;
         let (id, agent, prompt) = office.next_job().ok_or(Error::internal())?;
         let task = office
             .tasks
@@ -465,11 +485,13 @@ impl Store {
 mod tests {
     use super::*;
     fn test_workspace() -> String {
-        std::env::current_dir()
+        let path = std::env::current_dir()
             .unwrap()
-            .to_str()
-            .unwrap()
-            .to_owned()
+            .join("target")
+            .join("store-test-workspaces")
+            .join(random());
+        std::fs::create_dir_all(&path).unwrap();
+        path.to_str().unwrap().to_owned()
     }
 
     #[test]
@@ -539,6 +561,7 @@ mod tests {
         office.edit(Edit::Save { agent }).unwrap();
         office
             .edit(Edit::Layout {
+                rooms: None,
                 items: vec![Item {
                     x: 3,
                     y: 4,
@@ -553,6 +576,7 @@ mod tests {
                 prompt: "secreto".into(),
                 parent: None,
                 manual: false,
+                room: None,
             })
             .unwrap();
         store.save(id, &mut office).unwrap();
@@ -580,6 +604,7 @@ mod tests {
             .unwrap();
         let mut config = store.export_config(&user).unwrap();
         config.offices.push(OfficeConfig {
+            rooms: vec![],
             name: "Inválida".into(),
             workspace: test_workspace(),
             items: vec![Item {

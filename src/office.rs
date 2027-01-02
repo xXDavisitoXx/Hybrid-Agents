@@ -69,6 +69,8 @@ pub struct Agent {
     pub limit: u32,
     #[serde(default)]
     pub workspace: Option<String>,
+    #[serde(default)]
+    pub room: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
@@ -84,6 +86,8 @@ pub enum Status {
 
 #[derive(Serialize, Deserialize)]
 pub struct Task {
+    #[serde(default)]
+    pub room: Option<String>,
     pub id: String,
     pub agent: String,
     pub name: String,
@@ -106,6 +110,52 @@ pub struct Item {
     pub text: Option<String>,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Room {
+    pub id: String,
+    pub name: String,
+    pub x: u8,
+    pub y: u8,
+    pub width: u8,
+    pub height: u8,
+}
+
+pub(crate) fn default_rooms() -> Vec<Room> {
+    [
+        ("meeting", "Reuniones", 0, 0, 10, 9),
+        ("management", "Dirección", 11, 0, 11, 9),
+        ("vice-presidency", "Vicepresidencia", 23, 0, 8, 9),
+        ("cafe", "Cafetería", 32, 0, 5, 9),
+        ("games", "Sala de juegos", 0, 11, 10, 9),
+        ("team", "Sala de equipo", 11, 11, 20, 9),
+        ("development", "Desarrollo", 38, 0, 7, 9),
+        ("editing", "Edición", 38, 11, 7, 9),
+        ("reception", "Recepción", 32, 11, 5, 9),
+    ]
+    .into_iter()
+    .map(|(id, name, x, y, width, height)| Room {
+        id: id.into(),
+        name: name.into(),
+        x,
+        y,
+        width,
+        height,
+    })
+    .collect()
+}
+
+fn valid_room_name(name: &str) -> bool {
+    valid(name, 128)
+        && name.chars().count() <= 32
+        && name.trim() == name
+        && !name.starts_with('.')
+        && !name.contains(['/', '\\', ':'])
+}
+
+fn room_folder(workspace: &str, room: &Room) -> PathBuf {
+    Path::new(workspace).join(&room.name)
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct Office {
     pub name: String,
@@ -114,6 +164,8 @@ pub struct Office {
     pub agents: Vec<Agent>,
     pub tasks: Vec<Task>,
     pub items: Vec<Item>,
+    #[serde(default = "default_rooms")]
+    pub rooms: Vec<Room>,
     pub paused: bool,
     pub revision: u64,
 }
@@ -129,12 +181,19 @@ pub enum Edit {
     },
     Layout {
         items: Vec<Item>,
+        rooms: Option<Vec<Room>>,
     },
     Assign {
         agent: String,
         prompt: String,
         parent: Option<String>,
         manual: bool,
+        room: Option<String>,
+    },
+    AssignRoom {
+        room: String,
+        participants: Vec<String>,
+        prompt: String,
     },
     Start {
         id: String,
@@ -186,6 +245,7 @@ impl Office {
             auto: false,
             limit: 1024,
             workspace: None,
+            room: None,
         })
         .collect();
         Ok(Self {
@@ -194,9 +254,35 @@ impl Office {
             agents,
             tasks: vec![],
             items: vec![],
+            rooms: default_rooms(),
             paused: false,
             revision: 0,
         })
+    }
+    pub fn ensure_room_folders(&self) -> Result<()> {
+        if self.rooms.is_empty() || self.workspace.is_empty() {
+            return Ok(());
+        }
+        let workspace = workspace_path(&self.workspace)?;
+        for room in &self.rooms {
+            if !valid_room_name(&room.name) {
+                return Err(Error::bad(
+                    "Usa un nombre de sala único y válido como nombre de carpeta",
+                ));
+            }
+            let path = room_folder(&workspace, room);
+            match std::fs::create_dir(&path) {
+                Ok(()) => (),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
+                Err(_) => return Err(Error::bad("No se pudo crear la carpeta de la sala")),
+            }
+            if !std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
+                return Err(Error::bad(
+                    "La carpeta de la sala debe ser un directorio real",
+                ));
+            }
+        }
+        Ok(())
     }
     pub fn edit(&mut self, edit: Edit) -> Result<()> {
         match edit {
@@ -215,6 +301,21 @@ impl Office {
                     || !(64..=4096).contains(&agent.limit)
                 {
                     return Err(Error::bad("Revisa el perfil y el límite de salida"));
+                }
+                if agent
+                    .room
+                    .as_ref()
+                    .is_some_and(|id| !self.rooms.iter().any(|r| &r.id == id))
+                {
+                    return Err(Error::bad("Sala desconocida"));
+                }
+                if self.tasks.iter().any(|t| {
+                    t.agent == agent.id
+                        && t.room.is_some()
+                        && t.room != agent.room
+                        && matches!(t.status, Status::Pending | Status::Running)
+                }) {
+                    return Err(Error::bad("Hay tareas de sala activas"));
                 }
                 agent.workspace = agent.workspace.as_deref().map(workspace_path).transpose()?;
                 if agent.id.is_empty() {
@@ -254,7 +355,7 @@ impl Office {
                 }
                 self.agents.retain(|a| a.id != id);
             }
-            Edit::Layout { items } => {
+            Edit::Layout { items, rooms } => {
                 let mut positions = HashSet::new();
                 if items.len() > 200
                     || items.iter().any(|i| {
@@ -325,6 +426,53 @@ impl Office {
                 {
                     return Err(Error::bad("Distribución inválida"));
                 }
+                if let Some(rooms) = rooms {
+                    let mut ids = HashSet::new();
+                    let mut tiles = HashSet::new();
+                    let mut names = HashSet::new();
+                    if rooms.iter().any(|room| {
+                        !valid_room_name(&room.name) || !names.insert(room.name.to_lowercase())
+                    }) {
+                        return Err(Error::bad(
+                            "Usa un nombre de sala único y válido como nombre de carpeta",
+                        ));
+                    }
+                    if rooms.len() > 32
+                        || rooms.iter().any(|r| {
+                            let right = u16::from(r.x) + u16::from(r.width);
+                            let bottom = u16::from(r.y) + u16::from(r.height);
+                            !valid(&r.id, 64)
+                                || !ids.insert(r.id.as_str())
+                                || r.width == 0
+                                || r.height == 0
+                                || right > 45
+                                || bottom > 20
+                                || !(r.y..bottom as u8)
+                                    .all(|y| (r.x..right as u8).all(|x| tiles.insert((x, y))))
+                        })
+                    {
+                        return Err(Error::bad(
+                            "Los límites de las salas deben estar dentro del mapa y no solaparse",
+                        ));
+                    }
+                    if self.tasks.iter().any(|t| {
+                        matches!(t.status, Status::Pending | Status::Running)
+                            && t.room.as_deref().is_some_and(|id| !ids.contains(id))
+                    }) {
+                        return Err(Error::bad("Hay tareas de sala activas"));
+                    }
+                    for agent in &mut self.agents {
+                        if agent.room.as_deref().is_some_and(|id| !ids.contains(id)) {
+                            agent.room = None;
+                        }
+                    }
+                    for task in &mut self.tasks {
+                        if task.room.as_deref().is_some_and(|id| !ids.contains(id)) {
+                            task.room = None;
+                        }
+                    }
+                    self.rooms = rooms;
+                }
                 self.items = items;
             }
             Edit::Assign {
@@ -332,6 +480,7 @@ impl Office {
                 prompt,
                 parent,
                 manual,
+                room,
             } => {
                 let a = self
                     .agents
@@ -351,7 +500,11 @@ impl Office {
                 {
                     return Err(Error::bad("Dependencia inválida"));
                 }
+                if room.is_some() && a.room != room {
+                    return Err(Error::bad("Selecciona un agente de la sala"));
+                }
                 self.tasks.push(Task {
+                    room,
                     id: random(),
                     agent,
                     name: a.name.clone(),
@@ -364,6 +517,43 @@ impl Office {
                     model: a.model.clone(),
                     provider: a.provider,
                 });
+            }
+            Edit::AssignRoom {
+                room,
+                participants,
+                prompt,
+            } => {
+                let mut unique = HashSet::new();
+                if participants.len() < 2
+                    || participants.iter().any(|id| {
+                        !unique.insert(id)
+                            || !self
+                                .agents
+                                .iter()
+                                .any(|a| a.id == *id && a.room.as_ref() == Some(&room))
+                    })
+                {
+                    return Err(Error::bad("Selecciona al menos dos agentes de la sala"));
+                }
+                if self.tasks.len() + participants.len() > 100
+                    || prompt.trim().is_empty()
+                    || prompt.len() > 12000
+                {
+                    return Err(Error::bad(
+                        "Máximo 100 tareas por proyecto y 12 KB por mensaje",
+                    ));
+                }
+                let mut parent = None;
+                for agent in participants {
+                    self.edit(Edit::Assign {
+                        agent,
+                        prompt: prompt.clone(),
+                        parent,
+                        manual: true,
+                        room: Some(room.clone()),
+                    })?;
+                    parent = self.tasks.last().map(|t| t.id.clone());
+                }
             }
             Edit::Start { id } => self.task(&id, &[Status::Pending])?.manual = true,
             Edit::Cancel { id } => {
@@ -388,6 +578,28 @@ impl Office {
             .find(|t| t.id == id && states.contains(&t.status))
             .ok_or(Error::bad("La tarea ya no está disponible"))
     }
+    pub fn cancel_blocked_room_tasks(&mut self) {
+        let mut stopped = HashSet::new();
+        // Dependencies are always added before their descendants.
+        for task in &mut self.tasks {
+            if task.room.is_some()
+                && task.status == Status::Pending
+                && task
+                    .parent
+                    .as_deref()
+                    .is_some_and(|id| stopped.contains(id))
+            {
+                task.status = Status::Cancelled;
+            }
+            if matches!(
+                task.status,
+                Status::Failed | Status::Cancelled | Status::Interrupted
+            ) {
+                stopped.insert(task.id.as_str());
+            }
+        }
+    }
+
     pub fn next_job(&self) -> Option<(String, Agent, String)> {
         if self.paused {
             return None;
@@ -409,8 +621,24 @@ impl Office {
                     prompt.push_str("\n\nEntrega anterior como referencia:\n");
                     prompt.extend(parent.result.chars().take(10000));
                 }
+                if let Some(room) = &t.room {
+                    prompt.push_str("\n\nColaboración de sala: contribuye a la tarea según tu rol. Usa las entregas como referencia.");
+                    for previous in self.tasks.iter().rev().filter(|q| {
+                        q.room.as_ref() == Some(room) && q.status == Status::Done
+                            && q.agent != t.agent && Some(&q.id) != t.parent.as_ref()
+                    }).take(3) {
+                        prompt.push_str("\n\nEntrega compartida de ");
+                        prompt.push_str(&previous.name);
+                        prompt.push_str(":\n");
+                        prompt.extend(previous.result.chars().take(2000));
+                    }
+                }
                 let mut selected = a.clone();
-                if selected.workspace.is_none() && !self.workspace.is_empty() {
+                if !self.workspace.is_empty()
+                    && let Some(room) = self.rooms.iter().find(|room| Some(&room.id) == a.room.as_ref())
+                {
+                    selected.workspace = room_folder(&self.workspace, room).to_str().map(str::to_owned);
+                } else if selected.workspace.is_none() && !self.workspace.is_empty() {
                     selected.workspace = Some(self.workspace.clone());
                 }
                 Some((t.id.clone(), selected, prompt))
@@ -450,6 +678,7 @@ mod tests {
                 parent: None,
                 prompt: "informe".into(),
                 manual: true,
+                room: None,
             })
             .unwrap();
         assert_eq!(
@@ -477,6 +706,7 @@ mod tests {
     fn layout_allows_editing_the_executive_suite() {
         let mut office = Office::new("Test".into(), test_workspace()).unwrap();
         let layout = |x, y| Edit::Layout {
+            rooms: None,
             items: vec![Item {
                 x,
                 y,
@@ -497,7 +727,7 @@ mod tests {
     #[test]
     fn new_catalog_objects_respect_multi_tile_footprints() {
         let mut office = Office::new("Test".into(), test_workspace()).unwrap();
-        let layout = |items| Edit::Layout { items };
+        let layout = |items| Edit::Layout { rooms: None, items };
         let item = |x, y, kind: &str| Item {
             x,
             y,
@@ -572,6 +802,7 @@ mod tests {
         assert!(
             office
                 .edit(Edit::Layout {
+                    rooms: None,
                     items: vec![sign(None)]
                 })
                 .is_err()
@@ -579,6 +810,7 @@ mod tests {
         assert!(
             office
                 .edit(Edit::Layout {
+                    rooms: None,
                     items: vec![sign(Some(" "))]
                 })
                 .is_err()
@@ -586,12 +818,14 @@ mod tests {
         assert!(
             office
                 .edit(Edit::Layout {
+                    rooms: None,
                     items: vec![sign(Some("a".repeat(33).as_str()))]
                 })
                 .is_err()
         );
         office
             .edit(Edit::Layout {
+                rooms: None,
                 items: vec![sign(Some("My studio"))],
             })
             .unwrap();
@@ -599,6 +833,91 @@ mod tests {
         let encoded = serde_json::to_string(&office.items).unwrap();
         let decoded: Vec<Item> = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded[0].text.as_deref(), Some("My studio"));
+    }
+
+    #[test]
+    fn room_tasks_share_only_opted_in_results_and_follow_the_group_order() {
+        let mut office = Office::new("Test".into(), test_workspace()).unwrap();
+        let room = Room {
+            id: "studio".into(),
+            name: "Studio".into(),
+            x: 2,
+            y: 3,
+            width: 4,
+            height: 5,
+        };
+        let mut overlap = room.clone();
+        overlap.id = "overlap".into();
+        assert!(
+            office
+                .edit(Edit::Layout {
+                    items: vec![],
+                    rooms: Some(vec![room.clone(), overlap])
+                })
+                .is_err()
+        );
+        assert_eq!(office.rooms.len(), 9);
+        office
+            .edit(Edit::Layout {
+                items: vec![],
+                rooms: Some(vec![room.clone()]),
+            })
+            .unwrap();
+        let participants: Vec<_> = office
+            .agents
+            .iter_mut()
+            .take(2)
+            .map(|agent| {
+                agent.room = Some(room.id.clone());
+                agent.id.clone()
+            })
+            .collect();
+
+        office
+            .edit(Edit::Assign {
+                agent: participants[0].clone(),
+                prompt: "Privada".into(),
+                parent: None,
+                manual: true,
+                room: None,
+            })
+            .unwrap();
+        office.tasks[0].status = Status::Done;
+        office.tasks[0].result = "resultado privado".into();
+        let group = || Edit::AssignRoom {
+            room: room.id.clone(),
+            participants: participants.clone(),
+            prompt: "Informe".into(),
+        };
+        office.edit(group()).unwrap();
+        assert_eq!(office.next_job().unwrap().1.id, participants[0]);
+        office.tasks[1].status = Status::Done;
+        office.tasks[1].result = "entrega de grupo".into();
+        let (_, agent, prompt) = office.next_job().unwrap();
+        assert_eq!(agent.id, participants[1]);
+        assert!(prompt.contains("entrega de grupo"));
+        assert!(!prompt.contains("resultado privado"));
+
+        office.edit(group()).unwrap();
+        assert!(
+            office
+                .edit(Edit::Layout {
+                    items: vec![],
+                    rooms: Some(vec![])
+                })
+                .is_err()
+        );
+        office.tasks[2].status = Status::Done;
+        office.tasks[3].status = Status::Failed;
+        office.cancel_blocked_room_tasks();
+        assert_eq!(office.tasks[4].status, Status::Cancelled);
+        office
+            .edit(Edit::Layout {
+                items: vec![],
+                rooms: Some(vec![]),
+            })
+            .unwrap();
+        assert!(office.agents.iter().all(|agent| agent.room.is_none()));
     }
 
     #[test]
@@ -611,6 +930,7 @@ mod tests {
             parent: None,
             prompt: "informe".into(),
             manual: false,
+            room: None,
         })
         .unwrap();
         o.edit(Edit::Assign {
@@ -618,6 +938,7 @@ mod tests {
             parent: Some(o.tasks[0].id.clone()),
             prompt: "revisa".into(),
             manual: false,
+            room: None,
         })
         .unwrap();
         assert!(o.next_job().is_none());
