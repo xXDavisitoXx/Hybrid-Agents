@@ -181,28 +181,13 @@ function renderLogin() {
 }
 function renderSetup(draft) {
     side.className = 'login';
-    const setup = el('section'), locale = el('section');
-    setup.append(el('h1', t('Crea tu oficina')), el('p', t('Introduce el código de la terminal y elige las credenciales de administración.')));
-    const readDraft = credentials(setup, false, draft);
-    locale.append(languagePicker(() => {
+    side.replaceChildren(el('h1', t('Crea tu oficina')), el('p', t('Introduce el código de la terminal y elige las credenciales de administración.')));
+    const readDraft = credentials(side, false, draft);
+    side.querySelector('form').prepend(languagePicker(() => {
         renderSetup(readDraft());
         view.setLayout([]);
         view.draw();
     }));
-    const tabs = el('div', '', 'side-tabs');
-    const setupTab = button(t('Configuración'), () => showLanguage(false));
-    const localeTab = button(t('Idioma'), () => showLanguage(true));
-    function showLanguage(show) {
-        setup.hidden = show;
-        locale.hidden = !show;
-        setupTab.classList.toggle('active', !show);
-        localeTab.classList.toggle('active', show);
-        setupTab.setAttribute('aria-pressed', String(!show));
-        localeTab.setAttribute('aria-pressed', String(show));
-    }
-    tabs.append(setupTab, localeTab);
-    side.replaceChildren(tabs, setup, locale);
-    showLanguage(draft !== undefined);
 }
 async function init() {
     session = await api('session');

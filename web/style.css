@@ -48,6 +48,6 @@ dialog>.settings-item:hover{background:#373d52}dialog>.settings-back{width:auto;
 .folder-picker{margin:12px 0;padding:12px;background:#10141e;border:1px solid var(--line);border-radius:10px}.folder-picker small{overflow-wrap:anywhere}.folder-picker .row{margin:10px 0}.folder-list{max-height:180px;overflow:auto;display:grid;gap:5px}.folder-list button{text-align:left;width:100%;background:#262a39}
 @media(max-width:1300px){header{flex-wrap:wrap}#officeControls{order:4;width:100%}}
 @media(max-width:850px){body{height:auto;min-height:100dvh}header{min-height:60px;padding:9px 12px;gap:8px}nav{order:0;width:100%;justify-content:center}nav button{padding:6px 12px}#officeControls{gap:6px}#tools,#zoomControls{gap:6px}#officeControls button,#officeControls select{padding-block:6px}main,main:has(.login){display:flex;height:auto;flex-direction:column}#world{height:clamp(440px,90vw,620px)}aside{border-right:0;border-bottom:1px solid var(--line)}#side.login{padding:24px;max-width:560px;width:100%;margin:auto}main:has(.login) #world{height:clamp(190px,55vw,350px)}#editorActions button{padding:6px}#palette button{min-width:124px}}
-.login>.side-tabs{margin-bottom:20px}.login select[data-language-picker],dialog select[data-language-picker]{display:block;width:100%;margin-top:6px}
+.login select[data-language-picker],dialog select[data-language-picker]{display:block;width:100%;margin-top:6px}
 
 form input[type="checkbox"]{display:inline-block;width:auto;margin:0 0 0 8px;vertical-align:middle}
