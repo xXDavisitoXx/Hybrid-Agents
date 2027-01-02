@@ -159,11 +159,15 @@ async fn session(State(app): State<App>, h: HeaderMap) -> Result<Json<Value>> {
     let api = app.engines.api_host().map(str::to_owned);
     app.db(move |s| {
         let Ok(user) = s.auth(&token) else {
-            return Ok(Json(json!({"setup":s.setup.is_some()})));
+            return if s.setup.is_some() {
+                Ok(Json(json!({"setup":true,"office_root":office::office_root()?})))
+            } else {
+                Ok(Json(json!({"setup":false})))
+            };
         };
         let listen = if user.admin { Some(s.listen()?) } else { None };
         Ok(Json(
-            json!({"user":user,"projects":s.projects(&user)?,"listen":listen,"api":api}),
+            json!({"user":user,"projects":s.projects(&user)?,"listen":listen,"api":api,"office_root":office::office_root()?}),
         ))
     })
     .await
@@ -190,9 +194,30 @@ async fn browse_workspaces(
 }
 
 #[derive(Deserialize)]
+struct SetupBrowseWorkspace {
+    path: Option<String>,
+    code: String,
+}
+
+async fn browse_setup_workspaces(
+    State(app): State<App>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Json(q): Json<SetupBrowseWorkspace>,
+) -> Result<Json<Value>> {
+    app.db(move |s| {
+        if !addr.ip().is_loopback() || s.setup.as_ref() != Some(&q.code) {
+            return Err(Error::bad("Código de alta no válido"));
+        }
+        workspace::browse_setup(q.path.as_deref()).map(Json)
+    })
+    .await
+}
+
+#[derive(Deserialize)]
 struct Wait {
     since: Option<u64>,
 }
+
 async fn project(
     State(app): State<App>,
     h: HeaderMap,
@@ -279,17 +304,14 @@ async fn edit(
 #[derive(Deserialize)]
 struct NewProject {
     name: String,
-    workspace: String,
 }
 async fn create(
     State(app): State<App>,
     h: HeaderMap,
     Json(data): Json<NewProject>,
 ) -> Result<Json<i64>> {
-    app.with_user(&h, move |s, u| {
-        s.create(&u, data.name, data.workspace).map(Json)
-    })
-    .await
+    app.with_user(&h, move |s, u| s.create(&u, data.name).map(Json))
+        .await
 }
 
 async fn export_config(State(app): State<App>, h: HeaderMap) -> Result<Json<Configuration>> {
@@ -386,7 +408,10 @@ fn routes(app: App) -> Router {
         .route("/api/connections", get(connections).post(save_connection))
         .route("/api/connections/{id}", post(remove_connection))
         .route("/api/projects", post(create))
-        .route("/api/workspaces", get(browse_workspaces))
+        .route(
+            "/api/workspaces",
+            get(browse_workspaces).post(browse_setup_workspaces),
+        )
         .route("/api/projects/{id}", get(project).post(edit));
     for (path, mime, body) in [
         (
@@ -396,7 +421,11 @@ fn routes(app: App) -> Router {
         ),
         ("/style.css", "text/css", include_str!("../web/style.css")),
         ("/app.js", "text/javascript", include_str!("../web/app.js")),
-        ("/i18n.js", "text/javascript", include_str!("../web/i18n.js")),
+        (
+            "/i18n.js",
+            "text/javascript",
+            include_str!("../web/i18n.js"),
+        ),
         (
             "/office.js",
             "text/javascript",
@@ -420,11 +449,20 @@ fn routes(app: App) -> Router {
 #[tokio::main(worker_threads = 2)]
 async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let dir = security::directory()?;
-    let workspace_root = office::configure_workspace_root(&dir)?;
+    office::configure_workspace_root(&dir)?;
     let lock = std::fs::File::create(dir.join("server.lock"))?;
     lock.try_lock()
         .map_err(|_| "Ya hay otra instancia usando este directorio")?;
     let store = Store::open(rusqlite::Connection::open(dir.join("office.sqlite"))?)?;
+    if let Some(root) = store.configured_office_root()? {
+        let path = std::path::PathBuf::from(root);
+        if std::env::var_os("HYBRID_WORKSPACE_ROOT").is_none()
+            || path.starts_with(office::workspace_root()?)
+        {
+            office::set_office_root(path);
+        }
+    }
+    let workspace_root = office::office_root()?;
     let listen = if store.setup.is_some() || std::env::args().any(|a| a == "--localhost") {
         SocketAddr::from((
             [127, 0, 0, 1],

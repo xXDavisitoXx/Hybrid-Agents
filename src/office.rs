@@ -7,6 +7,23 @@ use std::{
 };
 
 static WORKSPACE_ROOT: OnceLock<PathBuf> = OnceLock::new();
+static OFFICE_ROOT: OnceLock<PathBuf> = OnceLock::new();
+
+pub fn set_office_root(root: PathBuf) {
+    let _ = OFFICE_ROOT.set(root);
+}
+
+pub fn office_root() -> Result<PathBuf> {
+    OFFICE_ROOT.get().cloned().map_or_else(workspace_root, Ok)
+}
+
+pub fn setup_workspace_path(value: &str) -> Result<String> {
+    if std::env::var_os("HYBRID_WORKSPACE_ROOT").is_some() {
+        workspace_path(value)
+    } else {
+        absolute_directory(value)
+    }
+}
 
 pub fn workspace_root() -> Result<PathBuf> {
     WORKSPACE_ROOT
@@ -34,7 +51,7 @@ pub fn configure_workspace_root(data_dir: &Path) -> Result<PathBuf> {
     Ok(root)
 }
 
-pub fn workspace_path(value: &str) -> Result<String> {
+fn absolute_directory(value: &str) -> Result<String> {
     if value.len() > 4096 || value.chars().any(char::is_control) || !Path::new(value).is_absolute()
     {
         return Err(Error::bad("Introduce una ruta absoluta de workspace"));
@@ -44,15 +61,22 @@ pub fn workspace_path(value: &str) -> Result<String> {
     if !path.is_dir() {
         return Err(Error::bad("El workspace debe ser una carpeta"));
     }
-    let root = workspace_root()?;
-    if !path.starts_with(root) {
+    path.to_str()
+        .map(str::to_owned)
+        .ok_or(Error::bad("La ruta del workspace debe ser texto UTF-8"))
+}
+
+pub fn workspace_path(value: &str) -> Result<String> {
+    let value = absolute_directory(value)?;
+    let path = Path::new(&value);
+    if !path.starts_with(workspace_root()?)
+        && !OFFICE_ROOT.get().is_some_and(|root| path.starts_with(root))
+    {
         return Err(Error::bad(
             "El workspace debe estar dentro de la raíz permitida del servidor",
         ));
     }
-    path.to_str()
-        .map(str::to_owned)
-        .ok_or(Error::bad("La ruta del workspace debe ser texto UTF-8"))
+    Ok(value)
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -224,6 +248,54 @@ impl Office {
         if !valid(&name, 60) {
             return Err(Error::bad("Nombre de proyecto inválido"));
         }
+        Ok(Self::with_workspace(name, workspace_path(&workspace)?))
+    }
+
+    pub fn create_in<T>(
+        name: String,
+        root: &Path,
+        save: impl FnOnce(&Self) -> Result<T>,
+    ) -> Result<T> {
+        let name = name.trim().to_owned();
+        if !valid(&name, 60)
+            || name.starts_with('.')
+            || name.ends_with('.')
+            || name.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|'])
+        {
+            return Err(Error::bad(
+                "Usa un nombre de oficina válido como nombre de carpeta",
+            ));
+        }
+        if std::fs::canonicalize(root).as_deref().ok() != Some(root) {
+            return Err(Error::bad(
+                "La carpeta del workspace no existe o no es accesible",
+            ));
+        }
+        let path = root.join(&name);
+        let workspace = path
+            .to_str()
+            .ok_or(Error::bad("Ruta de workspace inválida"))?;
+        std::fs::create_dir(&path).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                Error::bad("Ya existe una carpeta con el nombre de la oficina")
+            } else {
+                Error::bad("No se pudo crear la carpeta de la oficina")
+            }
+        })?;
+        let office = Self::with_workspace(name, workspace.to_owned());
+        let result = office
+            .create_room_folders(workspace)
+            .and_then(|()| save(&office));
+        if result.is_err() {
+            for room in &office.rooms {
+                let _ = std::fs::remove_dir(room_folder(workspace, room));
+            }
+            let _ = std::fs::remove_dir(path);
+        }
+        result
+    }
+
+    fn with_workspace(name: String, workspace: String) -> Self {
         let agents = [
             ("Vera", "Coordinación"),
             ("Leo", "Desarrollo"),
@@ -248,29 +320,32 @@ impl Office {
             room: None,
         })
         .collect();
-        Ok(Self {
+        Self {
             name,
-            workspace: workspace_path(&workspace)?,
+            workspace,
             agents,
             tasks: vec![],
             items: vec![],
             rooms: default_rooms(),
             paused: false,
             revision: 0,
-        })
+        }
     }
     pub fn ensure_room_folders(&self) -> Result<()> {
         if self.rooms.is_empty() || self.workspace.is_empty() {
             return Ok(());
         }
-        let workspace = workspace_path(&self.workspace)?;
+        self.create_room_folders(&workspace_path(&self.workspace)?)
+    }
+
+    fn create_room_folders(&self, workspace: &str) -> Result<()> {
         for room in &self.rooms {
             if !valid_room_name(&room.name) {
                 return Err(Error::bad(
                     "Usa un nombre de sala único y válido como nombre de carpeta",
                 ));
             }
-            let path = room_folder(&workspace, room);
+            let path = room_folder(workspace, room);
             match std::fs::create_dir(&path) {
                 Ok(()) => (),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),

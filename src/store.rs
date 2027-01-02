@@ -5,7 +5,7 @@ use crate::{
     providers::{Connection as ProviderConnection, Provider},
     random,
 };
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -176,6 +176,7 @@ impl Store {
         db.execute_batch("PRAGMA foreign_keys=ON;
             CREATE TABLE IF NOT EXISTS users(name TEXT PRIMARY KEY,hash TEXT NOT NULL,admin INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS projects(id INTEGER PRIMARY KEY,owner TEXT NOT NULL REFERENCES users(name),name TEXT NOT NULL,body TEXT NOT NULL,ready INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS office_root(id INTEGER PRIMARY KEY, path TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS settings(id INTEGER PRIMARY KEY,listen TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS connections(id TEXT PRIMARY KEY,owner TEXT NOT NULL REFERENCES users(name),name TEXT NOT NULL,kind TEXT NOT NULL,url TEXT NOT NULL,api_key TEXT NOT NULL DEFAULT '');
             INSERT OR IGNORE INTO settings VALUES(1,'127.0.0.1:8443');")?;
@@ -220,9 +221,28 @@ impl Store {
             .map_err(|_| Error::internal())
     }
 
-    pub fn create_user(&mut self, user: &User, hash: String, workspace: String) -> Result<()> {
-        let office = Office::new("Mi oficina".into(), workspace)?;
-        let body = serde_json::to_string(&office)?;
+    pub fn configured_office_root(&self) -> Result<Option<String>> {
+        Ok(self
+            .db
+            .query_row("SELECT path FROM office_root WHERE id=1", [], |row| {
+                row.get(0)
+            })
+            .optional()?)
+    }
+
+    pub fn create_user(
+        &mut self,
+        user: &User,
+        hash: String,
+        name: String,
+        workspace: String,
+    ) -> Result<Option<std::path::PathBuf>> {
+        let initial = self.setup.is_some();
+        let root = if initial {
+            std::path::PathBuf::from(crate::office::setup_workspace_path(&workspace)?)
+        } else {
+            crate::office::office_root()?
+        };
         let tx = self.db.transaction()?;
         if tx.execute(
             "INSERT OR IGNORE INTO users VALUES(?1,?2,?3)",
@@ -231,14 +251,19 @@ impl Store {
         {
             return Err(Error::bad("Usuario existente"));
         }
-        tx.execute(
-            "INSERT INTO projects(owner,name,body,ready) VALUES(?1,'Mi oficina',?2,0)",
-            params![user.name, body],
-        )?;
-        office.ensure_room_folders()?;
-        tx.commit()?;
+        Office::create_in(name, &root, |office| {
+            tx.execute(
+                "INSERT INTO projects(owner,name,body,ready) VALUES(?1,?2,?3,0)",
+                params![user.name, office.name, serde_json::to_string(office)?],
+            )?;
+            if initial {
+                tx.execute("INSERT INTO office_root VALUES(1,?1)", [root.to_str()])?;
+            }
+            tx.commit()?;
+            Ok(())
+        })?;
         self.setup = None;
-        Ok(())
+        Ok(initial.then_some(root))
     }
     pub fn session(&mut self, user: User) -> String {
         self.sessions
@@ -267,17 +292,18 @@ impl Store {
             .query_map([&user.name], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?)
     }
-    pub fn create(&self, user: &User, name: String, workspace: String) -> Result<i64> {
+    pub fn create(&self, user: &User, name: String) -> Result<i64> {
         if self.projects(user)?.len() >= 50 {
             return Err(Error::bad("Máximo de 50 proyectos"));
         }
-        let office = Office::new(name, workspace)?;
-        office.ensure_room_folders()?;
-        self.db.execute(
-            "INSERT INTO projects(owner,name,body,ready) VALUES(?1,?2,?3,0)",
-            params![user.name, office.name, serde_json::to_string(&office)?],
-        )?;
-        Ok(self.db.last_insert_rowid())
+        let root = crate::office::office_root()?;
+        Office::create_in(name, &root, |office| {
+            self.db.execute(
+                "INSERT INTO projects(owner,name,body,ready) VALUES(?1,?2,?3,0)",
+                params![user.name, office.name, serde_json::to_string(office)?],
+            )?;
+            Ok(self.db.last_insert_rowid())
+        })
     }
     pub fn export_config(&self, user: &User) -> Result<Configuration> {
         let offices = self
@@ -495,6 +521,42 @@ mod tests {
     }
 
     #[test]
+    fn setup_saves_the_shared_directory_and_creates_the_named_office_with_rooms() {
+        let mut store = Store::open(Connection::open_in_memory().unwrap()).unwrap();
+        let user = User {
+            name: "admin".into(),
+            admin: true,
+        };
+        let root = test_workspace();
+        assert!(
+            store
+                .create_user(&user, "hash".into(), "../Fuera".into(), root.clone())
+                .is_err()
+        );
+        assert!(store.setup.is_some());
+        assert!(store.configured_office_root().unwrap().is_none());
+
+        store
+            .create_user(&user, "hash".into(), "Estudio Norte".into(), root.clone())
+            .unwrap();
+        assert_eq!(
+            store.configured_office_root().unwrap().as_deref(),
+            Some(root.as_str())
+        );
+        let projects = store.projects(&user).unwrap();
+        assert_eq!(projects[0].1, "Estudio Norte");
+        let office = store.access(&user, projects[0].0).unwrap();
+        let folder = std::path::Path::new(&root).join("Estudio Norte");
+        assert_eq!(std::path::Path::new(&office.workspace), folder);
+        assert!(
+            office
+                .rooms
+                .iter()
+                .all(|room| folder.join(&room.name).is_dir())
+        );
+    }
+
+    #[test]
     fn connection_is_private_and_cannot_be_removed_while_assigned() {
         let mut store = Store::open(Connection::open_in_memory().unwrap()).unwrap();
         let user = User {
@@ -502,7 +564,7 @@ mod tests {
             admin: true,
         };
         store
-            .create_user(&user, "hash".into(), test_workspace())
+            .create_user(&user, "hash".into(), "Mi oficina".into(), test_workspace())
             .unwrap();
         let c = store
             .save_connection(
@@ -546,7 +608,7 @@ mod tests {
             admin: true,
         };
         store
-            .create_user(&user, "hash".into(), test_workspace())
+            .create_user(&user, "hash".into(), "Mi oficina".into(), test_workspace())
             .unwrap();
         let id = store.projects(&user).unwrap()[0].0;
         let mut office = store.access(&user, id).unwrap();
@@ -600,7 +662,7 @@ mod tests {
             admin: true,
         };
         store
-            .create_user(&user, "hash".into(), test_workspace())
+            .create_user(&user, "hash".into(), "Mi oficina".into(), test_workspace())
             .unwrap();
         let mut config = store.export_config(&user).unwrap();
         config.offices.push(OfficeConfig {

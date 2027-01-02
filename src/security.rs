@@ -148,6 +148,8 @@ pub struct Credentials {
     #[serde(default)]
     workspace: String,
     #[serde(default)]
+    office_name: String,
+    #[serde(default)]
     code: String,
     #[serde(default)]
     create: bool,
@@ -163,6 +165,7 @@ pub async fn login(
         name,
         password,
         workspace,
+        office_name,
         code,
         create,
     } = data;
@@ -241,7 +244,9 @@ pub async fn login(
                 if initial && s.setup.is_none() {
                     return Err(Error::denied());
                 }
-                s.create_user(&user, hash, workspace)?;
+                if let Some(root) = s.create_user(&user, hash, office_name, workspace)? {
+                    crate::office::set_office_root(root);
+                }
                 if create {
                     return Ok(None);
                 }

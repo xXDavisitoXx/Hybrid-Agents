@@ -1,6 +1,6 @@
 use crate::{
     Error, Result,
-    office::{workspace_path, workspace_root},
+    office::{office_root, setup_workspace_path, workspace_path, workspace_root},
 };
 use serde_json::{Value, json};
 use std::{
@@ -17,13 +17,47 @@ pub struct Workspace {
 }
 
 pub fn browse(path: Option<&str>) -> Result<Value> {
-    let root = workspace_root()?;
+    let default = office_root()?;
+    let current = workspace_path(
+        path.filter(|p| !p.is_empty()).unwrap_or(
+            default
+                .to_str()
+                .ok_or(Error::bad("Ruta de workspace inválida"))?,
+        ),
+    )?;
+    let root = if Path::new(&current).starts_with(&default) {
+        default
+    } else {
+        workspace_root()?
+    };
+    list_folders(&current, &root, workspace_path)
+}
+
+pub fn browse_setup(path: Option<&str>) -> Result<Value> {
+    if std::env::var_os("HYBRID_WORKSPACE_ROOT").is_some() {
+        return browse(path);
+    }
+    let default = workspace_root()?;
+    let current = setup_workspace_path(
+        path.filter(|p| !p.is_empty()).unwrap_or(
+            default
+                .to_str()
+                .ok_or(Error::bad("Ruta de workspace inválida"))?,
+        ),
+    )?;
+    let root = Path::new(&current)
+        .ancestors()
+        .last()
+        .ok_or(Error::internal())?;
+    list_folders(&current, root, setup_workspace_path)
+}
+
+fn list_folders(current: &str, root: &Path, validate: fn(&str) -> Result<String>) -> Result<Value> {
     let root_text = root
         .to_str()
         .ok_or(Error::bad("Ruta de workspace inválida"))?;
-    let current = workspace_path(path.filter(|p| !p.is_empty()).unwrap_or(root_text))?;
     let mut folders = Vec::new();
-    for entry in fs::read_dir(&current).map_err(|_| Error::bad("No se puede listar la carpeta"))? {
+    for entry in fs::read_dir(current).map_err(|_| Error::bad("No se puede listar la carpeta"))? {
         let entry = entry.map_err(|_| Error::bad("No se puede listar la carpeta"))?;
         let kind = entry
             .file_type()
@@ -32,7 +66,7 @@ pub fn browse(path: Option<&str>) -> Result<Value> {
             continue;
         }
         let name = entry.file_name().to_string_lossy().to_string();
-        if let Ok(folder) = workspace_path(&entry.path().to_string_lossy()) {
+        if let Ok(folder) = validate(&entry.path().to_string_lossy()) {
             folders.push(json!({"name":name,"path":folder}));
         }
         if folders.len() >= 200 {
@@ -44,7 +78,7 @@ pub fn browse(path: Option<&str>) -> Result<Value> {
         .parent()
         .filter(|p| p.starts_with(&root))
         .and_then(Path::to_str)
-        .unwrap_or(&current);
+        .unwrap_or(current);
     Ok(json!({"path":current,"root":root_text,"parent":parent,"folders":folders}))
 }
 

@@ -86,39 +86,73 @@ function field(name, value = '', type = 'text') {
     return node;
 }
 function label(text, node) { const l = el('label', text); l.append(node); return l; }
-function folderPicker(initial, onChoose) {
-    const box = el('div', '', 'folder-picker'), current = el('small', t('Cargando carpetas…')), folders = el('div', '', 'folder-list');
-    let parent = '', sequence = 0;
-    const up = button(t('↑ Subir'), () => void open(parent));
-    up.disabled = true;
-    const choose = button(t('Usar esta carpeta'), () => onChoose(current.textContent || ''), 'primary');
-    choose.disabled = true;
-    box.append(current, row(up, choose), folders);
+function folderPicker(caption, input, setupCode, fallback = '') {
+    const group = el('label', caption), controls = el('div', '', 'folder-field');
+    input.id = 'workspace-location';
+    group.htmlFor = input.id;
+    const picker = el('dialog', '', 'folder-picker'), address = field(t('Ruta absoluta'));
+    const current = el('small'), folders = el('div', '', 'folder-list');
+    current.setAttribute('role', 'status');
+    picker.setAttribute('aria-label', t('Elegir carpeta'));
+    let selected = '', sequence = 0;
+    const browse = button(t('Examinar…'), () => {
+        picker.showModal();
+        void open(input.value.trim() || fallback);
+    });
+    const cancel = button(t('Cancelar'), () => picker.close());
+    const choose = button(t('Usar esta carpeta'), () => {
+        input.value = selected;
+        picker.close();
+        input.focus();
+    }, 'primary');
+    const go = button(t('Ir'), () => void open(address.value.trim()));
+    address.setAttribute('aria-label', t('Ruta absoluta'));
+    address.onkeydown = e => {
+        if (e.key === 'Enter') {
+            e.preventDefault();
+            go.click();
+        }
+    };
+    picker.onclose = () => { ++sequence; };
+    const location = el('div', '', 'folder-field');
+    location.append(address, go);
+    picker.append(el('h2', t('Elegir carpeta')), location, current, folders, row(cancel, choose));
+    const container = el('div');
+    controls.append(input, browse);
+    container.append(group, controls, picker);
     async function open(path) {
         const ticket = ++sequence;
+        address.value = path;
+        current.textContent = t('Cargando carpetas…');
+        folders.replaceChildren();
+        choose.disabled = true;
+        const code = setupCode?.value.trim();
         try {
-            const listing = await api('workspaces' + (path ? '?path=' + encodeURIComponent(path) : ''));
-            if (ticket !== sequence)
+            const listing = code
+                ? await api('workspaces', { path, code })
+                : await api('workspaces' + (path ? '?path=' + encodeURIComponent(path) : ''));
+            if (ticket !== sequence || !picker.open)
                 return;
-            current.textContent = listing.path;
-            parent = listing.parent;
-            up.disabled = listing.path === listing.root;
+            address.value = selected = listing.path;
+            current.textContent = setupCode && !code ? t('Introduce el código de alta para examinar fuera del directorio predeterminado.') : '';
             choose.disabled = false;
-            folders.replaceChildren();
-            if (!listing.folders.length)
-                folders.append(el('small', t('No hay subcarpetas.')));
+            if (listing.parent !== listing.path) {
+                folders.append(button(t('Carpeta superior') + ' · ' + listing.parent, () => void open(listing.parent)));
+            }
             for (const folder of listing.folders)
                 folders.append(button('📁 ' + folder.name, () => void open(folder.path)));
+            if (!listing.folders.length)
+                folders.append(el('small', t('No hay subcarpetas.')));
         }
         catch (e) {
+            if (ticket !== sequence || !picker.open)
+                return;
+            current.textContent = e instanceof Error ? e.message : String(e);
             if (path)
-                void open('');
-            else
-                report(e);
+                folders.append(button(t('Ir al directorio predeterminado'), () => void open('')));
         }
     }
-    void open(initial);
-    return box;
+    return container;
 }
 function form(target, submit, action, ...nodes) {
     const f = el('form'), b = el('button', submit, 'primary');
@@ -150,8 +184,9 @@ const base = { id: '', name: '', avatar: 0, role: 'Asistente', provider: 'llama'
 const view = new OfficeView(by('scene'), id => menu(id), paint, markRoom);
 function credentials(target, create = false, draft) {
     const name = field(t('Usuario')), password = field(t('Contraseña'), '', 'password'), code = field(t('Código de la consola'));
-    const workspace = field(t('Ruta absoluta de la carpeta de la oficina'));
-    workspace.readOnly = true;
+    const workspace = field(t('Ruta absoluta'), draft?.workspace ?? (session.setup ? session.office_root : ''));
+    const officeName = field(t('Nombre de la oficina'), draft?.officeName ?? '');
+    officeName.maxLength = 60;
     password.minLength = 12;
     password.autocomplete = create || session.setup ? 'new-password' : 'current-password';
     name.autocomplete = 'username';
@@ -159,20 +194,19 @@ function credentials(target, create = false, draft) {
         name.value = draft.name;
         password.value = draft.password;
         code.value = draft.code;
-        workspace.value = draft.workspace;
     }
-    form(target, create ? t('Crear usuario') : session.setup ? t('Crear administrador') : t('Entrar a la oficina'), async () => {
-        if ((create || session.setup) && !workspace.value)
-            throw Error(t('Selecciona una carpeta para la primera oficina'));
-        await api('session', { name: name.value, password: password.value, workspace: workspace.value.trim(), code: code.value.trim(), create });
+    const officePrompt = el('div', '', 'office-prompt');
+    officePrompt.append(label(t('Nombre de la oficina'), officeName), el('small', t('Se creará una carpeta con este nombre dentro del directorio de workspaces.')));
+    form(target, create ? t('Crear usuario') : session.setup ? t('Crear oficina') : t('Entrar a la oficina'), async () => {
+        await api('session', { name: name.value, password: password.value, workspace: workspace.value.trim(), office_name: officeName.value.trim(), code: code.value.trim(), create });
         if (create) {
             dialog.close();
             notify(t('Usuario creado'));
         }
         else
             location.reload();
-    }, ...(session.setup ? [label(t('Código de alta inicial'), code)] : []), label(t('Usuario'), name), label(t('Contraseña · mínimo 12 caracteres'), password), ...(create || session.setup ? [label(t('Workspace de la primera oficina'), workspace), folderPicker(workspace.value, p => workspace.value = p)] : []));
-    return () => ({ name: name.value, password: password.value, code: code.value, workspace: workspace.value });
+    }, ...(session.setup ? [label(t('Código de alta inicial'), code)] : []), label(t('Usuario'), name), label(t('Contraseña · mínimo 12 caracteres'), password), ...(session.setup ? [folderPicker(t('Directorio de workspaces para las oficinas'), workspace, code)] : []), ...(create || session.setup ? [officePrompt] : []));
+    return () => ({ name: name.value, password: password.value, code: code.value, workspace: workspace.value, officeName: officeName.value });
 }
 function renderLogin() {
     side.className = 'login';
@@ -437,7 +471,6 @@ function profile(a = base) {
     const name = field(t('Nombre'), a.name), role = field(t('Rol'), a.id ? a.role : t('Asistente')), model = field(t('Modelo'), a.model), limit = field(t('Límite'), String(a.limit), 'number');
     const workspace = field(t('Ruta absoluta'), a.workspace || '');
     workspace.required = false;
-    workspace.readOnly = true;
     workspace.placeholder = t('Usar el workspace de la oficina');
     limit.min = '64';
     limit.max = '4096';
@@ -485,7 +518,7 @@ function profile(a = base) {
     models.onchange = () => { if (models.value)
         model.value = models.value; };
     void discover();
-    form(dialog, t('Guardar agente'), () => change({ op: 'save', agent: { ...a, name: name.value, role: role.value, provider: (connections.find(c => c.id === provider.value)?.kind || provider.value), connection: connections.some(c => c.id === provider.value) ? provider.value : '', model: model.value, avatar, limit: Number(limit.value), workspace: workspace.value.trim() || null, room: room.value || null } }), avatars, label(t('Nombre'), name), label(t('Rol e instrucciones'), role), label(t('Sala'), room), label(t('Proveedor'), provider), models, label(t('Modelo'), model), label(t('Máximo de tokens de salida por tarea'), limit), label(t('Workspace propio · vacío para usar el de la oficina ({workspace})', { workspace: office.workspace || t('sin asignar') }), workspace), button('Usar workspace de la oficina', () => workspace.value = ''), folderPicker(a.workspace || office.workspace, p => workspace.value = p));
+    form(dialog, t('Guardar agente'), () => change({ op: 'save', agent: { ...a, name: name.value, role: role.value, provider: (connections.find(c => c.id === provider.value)?.kind || provider.value), connection: connections.some(c => c.id === provider.value) ? provider.value : '', model: model.value, avatar, limit: Number(limit.value), workspace: workspace.value.trim() || null, room: room.value || null } }), avatars, label(t('Nombre'), name), label(t('Rol e instrucciones'), role), label(t('Sala'), room), label(t('Proveedor'), provider), models, label(t('Modelo'), model), label(t('Máximo de tokens de salida por tarea'), limit), folderPicker(t('Workspace propio · vacío para usar el de la oficina ({workspace})', { workspace: office.workspace || t('sin asignar') }), workspace, undefined, office.workspace), button('Usar workspace de la oficina', () => workspace.value = ''));
 }
 function assign(agent = '', parent = '') {
     if (!office.agents.length)
@@ -675,18 +708,23 @@ by('logout').onclick = async () => {
 };
 projects.onchange = () => openProject(Number(projects.value));
 by('addProject').onclick = () => {
-    modal(t('Crear proyecto'));
-    const name = field(t('Nombre')), workspace = field(t('Ruta absoluta de la carpeta'));
-    workspace.readOnly = true;
-    form(dialog, t('Crear'), async () => { if (!workspace.value)
-        throw Error(t('Selecciona una carpeta para la oficina')); const id = await api('projects', { name: name.value, workspace: workspace.value }); projects.add(new Option(name.value, String(id))); dialog.close(); await openProject(id); }, label(t('Nombre'), name), label(t('Workspace de la oficina'), workspace), folderPicker(office.workspace, p => workspace.value = p));
+    modal(t('Crear oficina'));
+    const name = field(t('Nombre de la oficina'));
+    name.maxLength = 60;
+    dialog.append(el('p', t('Directorio de workspaces para las oficinas')), el('p', session.office_root, 'office-root'));
+    form(dialog, t('Crear'), async () => {
+        const officeName = name.value.trim();
+        const id = await api('projects', { name: officeName });
+        projects.add(new Option(officeName, String(id)));
+        dialog.close();
+        await openProject(id);
+    }, label(t('Nombre de la oficina'), name));
 };
 by('workspace').onclick = () => {
     modal(t('Workspace de {office}', { office: office.name }));
-    const workspace = field('Ruta absoluta de la carpeta', office.workspace);
-    workspace.readOnly = true;
+    const workspace = field(t('Ruta absoluta de la carpeta'), office.workspace);
     dialog.append(el('p', t('Los agentes sin workspace propio usan esta carpeta. Pueden leer y escribir archivos de texto directamente. La ruta debe existir en el servidor.')));
-    form(dialog, t('Guardar workspace'), async () => { await change({ op: 'workspace', workspace: workspace.value }); previewLayout(); }, label(t('Carpeta de la oficina'), workspace), folderPicker(office.workspace, p => workspace.value = p));
+    form(dialog, t('Guardar workspace'), async () => { await change({ op: 'workspace', workspace: workspace.value }); previewLayout(); }, folderPicker(t('Carpeta de la oficina'), workspace));
 };
 by('pause').onclick = () => change({ op: 'pause', paused: !office.paused });
 by('plus').onclick = () => view.scale(1.2);
