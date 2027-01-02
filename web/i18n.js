@@ -75,6 +75,7 @@ const translations = {
     "Reanudar cola": ["Resume queue", "Reprendre la file d’attente", "Retomar fila"],
     "Pausar cola": ["Pause queue", "Mettre la file en pause", "Pausar fila"],
     "Agentes": ["Agents", "Agents", "Agentes"],
+    "Salas": ["Rooms", "Salles", "Salas"],
     "Proveedores": ["Providers", "Fournisseurs", "Fornecedores"],
     "Proveedores · ": ["Providers · ", "Fournisseurs · ", "Fornecedores · "],
     "＋ Conexión": ["＋ Connection", "＋ Connexion", "＋ Ligação"],

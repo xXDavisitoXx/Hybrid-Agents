@@ -9,6 +9,7 @@ function el(tag, text = '', cls = '') {
 const by = (id) => document.getElementById(id);
 const side = by('side'), board = by('board'), dialog = by('dialog');
 const projects = by('projects');
+const providerMenu = by('providerMenu'), providerToggle = by('providerToggle'), providerPanel = by('providerPanel');
 function localizeShell() {
     document.documentElement.lang = language();
     document.title = 'Hybrid Agents · ' + t('Oficina');
@@ -222,14 +223,80 @@ async function init() {
     connections = await api('connections');
     await openProject(Number(projects.value));
     by('settings').hidden = false;
-    setInterval(() => { if (sideTab === 'providers')
+    providerMenu.hidden = false;
+    setInterval(() => { if (!providerPanel.hidden)
         for (const c of connections)
             void refreshHealth(c); }, 30000);
 }
+function closeProviders() {
+    providerPanel.hidden = true;
+    providerToggle.setAttribute('aria-expanded', 'false');
+}
+function updateProviderStatus(c) {
+    const dot = document.getElementById('provider-status-' + c.id);
+    if (!dot)
+        return;
+    const state = health.get(c.id) || 'checking';
+    dot.className = 'status-dot ' + state;
+    dot.setAttribute('aria-label', state === 'ok' ? t('Conectado') : state === 'empty' ? t('Conectado sin modelos') : state === 'error' ? t('Sin conexión') : t('Comprobando'));
+}
+function openConnectionForm(c) {
+    closeProviders();
+    providerToggle.focus();
+    connectionForm(c);
+}
+function renderProviders() {
+    const check = () => { for (const c of connections)
+        void refreshHealth(c); };
+    const head = row(el('h2', t('Proveedores · ') + connections.length), button(t('＋ Conexión'), () => openConnectionForm()));
+    head.className = 'bar';
+    providerPanel.replaceChildren(head);
+    if (!connections.length) {
+        providerPanel.append(el('p', t('Crea una conexión local o una API para asignarla a tus agentes.')));
+        return;
+    }
+    for (const c of connections) {
+        const b = button('', () => openConnectionForm(c), 'provider-card');
+        const dot = el('span');
+        dot.id = 'provider-status-' + c.id;
+        dot.setAttribute('role', 'img');
+        const info = el('span', c.name);
+        info.append(el('small', c.kind === 'api' ? 'API' : c.kind === 'llama' ? 'llama.cpp' : 'Ollama'), el('small', c.url));
+        b.append(dot, info);
+        providerPanel.append(b);
+        updateProviderStatus(c);
+    }
+    providerPanel.append(el('small', t('Verde: disponible · Amarillo: comprobando o sin modelos · Rojo: sin conexión')));
+    providerPanel.append(button(t('Comprobar conexiones'), check));
+}
+providerToggle.onclick = () => {
+    if (!providerPanel.hidden) {
+        closeProviders();
+        return;
+    }
+    renderProviders();
+    providerPanel.hidden = false;
+    providerToggle.setAttribute('aria-expanded', 'true');
+    for (const c of connections)
+        void refreshHealth(c);
+};
+document.addEventListener('click', e => {
+    if (e.target instanceof Node && !providerMenu.contains(e.target))
+        closeProviders();
+});
+providerMenu.addEventListener('focusout', e => {
+    if (e.relatedTarget instanceof Node && !providerMenu.contains(e.relatedTarget))
+        closeProviders();
+});
+providerMenu.addEventListener('keydown', e => {
+    if (e.key === 'Escape' && !providerPanel.hidden) {
+        closeProviders();
+        providerToggle.focus();
+    }
+});
 async function refreshHealth(c) {
     health.set(c.id, 'checking');
-    if (sideTab === 'providers')
-        renderSide();
+    updateProviderStatus(c);
     try {
         const models = await api('models/' + c.id);
         health.set(c.id, models.length ? 'ok' : 'empty');
@@ -237,8 +304,7 @@ async function refreshHealth(c) {
     catch {
         health.set(c.id, 'error');
     }
-    if (sideTab === 'providers')
-        renderSide();
+    updateProviderStatus(c);
 }
 function connectionForm(c = { id: '', name: '', kind: 'ollama', url: 'http://127.0.0.1:11434/api' }) {
     modal(c.id ? t('Editar proveedor') : t('Nuevo proveedor'));
@@ -258,7 +324,6 @@ function connectionForm(c = { id: '', name: '', kind: 'ollama', url: 'http://127
         await api('connections', { id: c.id, name: name.value.trim(), kind: selected[2], url: url.value.trim(), api_key: key.value });
         connections = await api('connections');
         dialog.close();
-        renderSide();
         const saved = connections.find(x => x.id === c.id) || connections.at(-1);
         if (saved)
             void refreshHealth(saved);
@@ -272,7 +337,6 @@ function connectionForm(c = { id: '', name: '', kind: 'ollama', url: 'http://127
                 connections = await api('connections');
                 health.delete(c.id);
                 dialog.close();
-                renderSide();
             }
             catch (e) {
                 report(e);
@@ -325,35 +389,14 @@ function render() {
 }
 function renderSide() {
     const tabs = el('div', '', 'side-tabs');
-    for (const [id, title] of [['agents', 'Agentes'], ['providers', 'Proveedores']]) {
-        const b = button(t(title), () => { sideTab = id; renderSide(); if (id === 'providers')
-            for (const c of connections)
-                void refreshHealth(c); }, id === sideTab ? 'active' : '');
+    for (const [id, title] of [['agents', 'Agentes'], ['rooms', 'Salas']]) {
+        const b = button(t(title), () => { sideTab = id; renderSide(); side.querySelector('.side-tabs .active')?.focus(); }, id === sideTab ? 'active' : '');
         b.setAttribute('aria-pressed', String(id === sideTab));
         tabs.append(b);
     }
     side.replaceChildren(tabs);
-    if (sideTab === 'providers') {
-        const head = row(el('h2', t('Proveedores · ') + connections.length), button(t('＋ Conexión'), () => connectionForm()));
-        head.className = 'bar';
-        side.append(head);
-        if (!connections.length)
-            side.append(el('p', t('Crea una conexión local o una API para asignarla a tus agentes.')));
-        for (const c of connections) {
-            const state = health.get(c.id) || 'checking';
-            const b = button('', () => connectionForm(c), 'provider-card');
-            const dot = el('span', '', 'status-dot ' + state);
-            dot.setAttribute('aria-label', state === 'ok' ? t('Conectado') : state === 'empty' ? t('Conectado sin modelos') : state === 'error' ? t('Sin conexión') : t('Comprobando'));
-            const info = el('span', c.name);
-            info.append(el('small', c.kind === 'api' ? 'API' : c.kind === 'llama' ? 'llama.cpp' : 'Ollama'), el('small', c.url));
-            b.append(dot, info);
-            side.append(b);
-        }
-        side.append(el('small', t('Verde: disponible · Amarillo: comprobando o sin modelos · Rojo: sin conexión')));
-        side.append(button(t('Comprobar conexiones'), () => { for (const c of connections)
-            void refreshHealth(c); }));
+    if (sideTab === 'rooms')
         return;
-    }
     const running = office.tasks.filter(t => t.status === 'running');
     const head = row(el('h2', t('Equipo · ') + office.agents.length), button(t('＋ Agente'), () => profile()));
     head.className = 'bar';
@@ -684,9 +727,11 @@ function paint(x, y) {
         const previous = drafts.at(-1).find(i => i.x === x && i.y === y && i.kind === 'sign');
         const defaultTitle = defaultSigns.find(i => i.x === x && i.y === y)?.title;
         const entered = prompt(t('Texto del cartel'), previous?.text || (defaultTitle ? t(defaultTitle) : ''));
-        if (entered === null) return;
+        if (entered === null)
+            return;
         signText = entered.trim();
-        if (!signText || Array.from(signText).length > 32 || /[\x00-\x1f\x7f]/.test(signText)) return notify(t('El cartel debe tener entre 1 y 32 caracteres.'));
+        if (!signText || Array.from(signText).length > 32 || /[\x00-\x1f\x7f]/.test(signText))
+            return notify(t('El cartel debe tener entre 1 y 32 caracteres.'));
     }
     const width = selectedTool === 'boardTable' ? 6 : selectedTool === 'executiveDesk' ? 5 : selectedTool === 'conferenceScreen' ? 4 : selectedTool === 'officeDesk' ? 3 : ['workstation', 'meetingTable'].includes(selectedTool) ? 2 : 1;
     if (x + width > OFFICE_WIDTH)

@@ -26,6 +26,14 @@ form>button,aside>button.primary{margin-top:20px;width:100%;padding:12px}
 main:has(.login){grid-template-columns:min(420px,45vw) minmax(0,1fr)}
 .person{border:0;border-bottom:1px solid var(--line);width:100%;text-align:left;background:transparent;padding:12px 4px;gap:12px;border-radius:4px}
 .side-tabs{display:flex;gap:6px;border-bottom:1px solid var(--line);padding-bottom:12px}.side-tabs button{flex:1;background:transparent;border:0;color:var(--muted)}.side-tabs button.active{background:#243a39;color:var(--mint)}
+#providerMenu{position:relative}
+#providerToggle::after{content:"";display:inline-block;width:6px;height:6px;margin:0 0 3px 8px;border:solid currentColor;border-width:0 1px 1px 0;transform:rotate(45deg)}
+#providerToggle[aria-expanded="true"]{background:#243a39;color:var(--mint)}
+#providerPanel{position:absolute;top:calc(100% + 8px);left:0;z-index:4;width:min(320px,calc(100vw - 24px));max-height:65dvh;overflow:auto;padding:16px;background:var(--panel);border:1px solid var(--line);border-radius:12px;box-shadow:0 12px 32px #0007}
+#providerPanel .bar{margin:0 0 12px}
+#providerPanel>small{margin:12px 0}
+@media(min-width:851px){#providerPanel{left:auto;right:0}}
+@media(max-width:850px){header{position:relative}#providerMenu{position:static}#providerPanel{top:calc(100% + 4px);left:auto;right:12px}}
 .provider-card{display:flex;align-items:center;gap:12px;width:100%;padding:12px 4px;text-align:left;background:transparent;border:0;border-bottom:1px solid var(--line);border-radius:0}.provider-card>span:last-child{min-width:0;overflow:hidden;text-overflow:ellipsis}.provider-card small{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.status-dot{flex:none;width:10px;height:10px;border-radius:50%;background:#f6cb68;box-shadow:0 0 0 3px #f6cb6822}.status-dot.ok{background:#79ecc5;box-shadow:0 0 0 3px #79ecc522}.status-dot.error{background:#ff8585;box-shadow:0 0 0 3px #ff858522}
 .person canvas{border-radius:8px;image-rendering:pixelated;width:40px}.person span{flex:1;overflow:hidden;text-overflow:ellipsis}.person small{font-weight:400}.person em{color:var(--muted);font:11px monospace}.person em.on{color:var(--mint)}
 .bar{justify-content:space-between;margin:18px 0;flex-wrap:wrap}.bar h2{margin:0}
